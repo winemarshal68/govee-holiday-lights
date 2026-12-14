@@ -1,0 +1,56 @@
+name: Deploy to Cloudflare Pages
+
+on:
+  push:
+    branches: [main]
+
+env:
+  # ONE CARTA, EVERY SURFACE (Marshal, 2026-12-01). For a restaurant/venue site, put the venue's TablaVista
+  # slug here (= Restaurant.slug, the api-menu slug). The deploy then goes RED unless the live carta answers.
+  # Leave it empty ONLY for a project that is not a venue site: the check is skipped with a notice.
+  TABLAVISTA_SLUG: ""
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate sitemap.xml
+        run: node scripts/generate-sitemap.mjs
+        env:
+          SITE_ORIGIN: https://govee-holiday-lights.pages.dev
+
+      - name: Deploy to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy . --project-name=govee-holiday-lights --branch=main
+
+      # The website, table QR and TPV read ONE live TablaVista carta from api-menu, which 404s while the
+      # venue's carta is unpublished or the slug is wrong. A site with a 404 carta is not done.
+      - name: Check the live TablaVista carta
+        run: |
+          set -euo pipefail
+          slug="${TABLAVISTA_SLUG}"
+          if [ -z "${slug}" ]; then
+            echo "::notice::TABLAVISTA_SLUG is empty — not a venue site, live-carta check skipped. For a venue site, set TABLAVISTA_SLUG at the top of .github/workflows/deploy.yml."
+            case "${GITHUB_REPOSITORY#*/}" in site-*) echo "::warning::This repo is named site-*: if it is a venue site, set TABLAVISTA_SLUG so a missing carta turns the deploy red." ;; esac
+            exit 0
+          fi
+          url="https://api-menu.nexogrx.es/menu/${slug}/food"
+          code=000; items=0
+          for attempt in 1 2 3 4 5 6; do
+            code="$(curl -sS -o carta.json -w '%{http_code}' --max-time 15 "${url}" || echo 000)"
+            if [ "${code}" = "200" ]; then
+              items="$(jq '[.categories[]?.items[]?] | length' carta.json 2>/dev/null || echo 0)"
+              if [ "${items}" -ge 1 ]; then echo "Live carta OK: ${url} -> 200, ${items} items"; exit 0; fi
+            fi
+            [ "${attempt}" -lt 6 ] && sleep 10
+          done
+          echo "::error::Carta not live for '${slug}': ${url} -> HTTP ${code}, ${items} items. Publish the venue's carta in TablaVista and check TABLAVISTA_SLUG equals Restaurant.slug."
+          exit 1
